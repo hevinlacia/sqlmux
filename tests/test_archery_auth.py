@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -67,7 +68,7 @@ def test_expired_response_detection():
 
 
 def test_expired_chrome_session_falls_back_to_password():
-    # chrome session 被服务端判过期(302→登录页 HTML)→ 标记 dead → 账密重登重试成功
+    # chrome session 被服务端判过期(302→登录页 HTML)→ 进冷却 → 账密重登重试成功
     http = FakeHttp([(200, LOGIN_PAGE), (200, _ok_payload())])
     sessions = {
         "chrome": _Session("c1", "s1", "chrome"),
@@ -76,12 +77,12 @@ def test_expired_chrome_session_falls_back_to_password():
     client = _client(http, sessions)
     columns, rows = asyncio.run(client.query("inst", "wms", "SELECT 1", 100))
     assert rows == [[1]]
-    assert client._dead_sources == {"chrome"}
+    assert list(client._cooldown_until) == ["chrome"]
     assert http.paths == ["/query/", "/query/"]  # 失败后自动重试了一次
 
 
-def test_extraction_miss_goes_password_without_dead_mark():
-    # Chrome/env 都提取不到(未登录/未配置)→ 静默落到账密,不标记 dead
+def test_extraction_miss_goes_password_without_cooldown():
+    # Chrome/env 都提取不到(未登录/未配置)→ 静默落到账密,不进冷却
     http = FakeHttp([(200, _ok_payload())])
     sessions = {
         "chrome": None,
@@ -91,11 +92,11 @@ def test_extraction_miss_goes_password_without_dead_mark():
     client = _client(http, sessions)
     _, rows = asyncio.run(client.query("inst", "wms", "SELECT 1", 100))
     assert rows == [[1]]
-    assert client._dead_sources == set()
+    assert client._cooldown_until == {}
 
 
-def test_login_action_failure_marks_source_dead():
-    # 提取动作本身抛错(如 chrome 环境坏了)→ 标记 dead → 落到账密
+def test_login_action_failure_cools_source_down():
+    # 提取动作本身抛错(如 chrome 环境坏了)→ 进冷却 → 落到账密
     http = FakeHttp([(200, _ok_payload())])
     sessions = {"password": _Session("c", "s", "password")}
 
@@ -109,7 +110,46 @@ def test_login_action_failure_marks_source_dead():
     client._session_from = fake_session_from  # type: ignore[method-assign]
     _, rows = asyncio.run(client.query("inst", "wms", "SELECT 1", 100))
     assert rows == [[1]]
-    assert client._dead_sources == {"chrome"}
+    assert list(client._cooldown_until) == ["chrome"]
+
+
+def test_cooled_source_recovers_after_expiry(monkeypatch):
+    # 回归(2026-11-27 线上实测):来源冷却到期必须自动重试,不得永久失效。
+    # 旧实现用进程级 dead 集合,Chrome 死一次 + 账密失败一次后整个进程永远查不了。
+    http = FakeHttp([(200, _ok_payload())])
+    sessions = {"chrome": _Session("c", "s", "chrome")}
+    client = _client(http, sessions)
+    client._start_cooldown("chrome")
+    client._cooldown_until["chrome"] = time.monotonic() - 1  # 冷却已到期
+    _, rows = asyncio.run(client.query("inst", "wms", "SELECT 1", 100))
+    assert rows == [[1]]
+    assert client._cooldown_until == {}
+
+
+def test_all_sources_cooling_forces_full_retry():
+    # 全部来源冷却中 + 超过强刷间隔 → 清空冷却重跑整链(自愈),而不是直接报错
+    http = FakeHttp([(200, _ok_payload())])
+    sessions = {"password": _Session("c", "s", "password")}
+    client = _client(http, sessions)
+    for source in ("chrome", "env-cookie", "password"):
+        client._start_cooldown(source)
+    client._last_force_retry = float("-inf")
+    _, rows = asyncio.run(client.query("inst", "wms", "SELECT 1", 100))
+    assert rows == [[1]]
+
+
+def test_all_sources_cooling_throttled_error_lists_sources():
+    # 冷却中且刚刚强刷过 → 报错里要带每个来源的原因与等待提示(可诊断)
+    http = FakeHttp([])
+    client = _client(http, {})
+    for source in ("chrome", "env-cookie", "password"):
+        client._start_cooldown(source)
+    client._last_force_retry = time.monotonic()
+    with pytest.raises(ArcheryError) as excinfo:
+        asyncio.run(client.query("inst", "wms", "SELECT 1", 100))
+    message = str(excinfo.value)
+    assert "cooling down" in message
+    assert "retry in" in message
 
 
 def test_all_sources_expired_raises_exhausted():
@@ -121,7 +161,22 @@ def test_all_sources_expired_raises_exhausted():
     client = _client(http, sessions)
     with pytest.raises(ArcheryError, match="exhausted"):
         asyncio.run(client.query("inst", "wms", "SELECT 1", 100))
-    assert client._dead_sources == {"chrome", "password"}
+    assert set(client._cooldown_until) == {"chrome", "password"}
+
+
+def test_cookie_source_overrides_stale_jar_cookie(monkeypatch):
+    # 用户重新登录 Chrome 后 cookie 变了:必须覆盖 jar 旧值,否则永远用死 cookie
+    monkeypatch.setattr(
+        "sqlmux.archery._chrome_session", lambda: ("fresh-csrf", "fresh-sid")
+    )
+    http = FakeHttp([])
+    client = ArcheryClient()
+    client._http = http
+    http.set_cookie("sessionid", "stale-sid", "archery.example.com")
+    session = asyncio.run(client._session_from("chrome", http))
+    assert session is not None and session.sessionid == "fresh-sid"
+    assert http.cookies["sessionid"] == "fresh-sid"
+    assert http.cookies["csrftoken"] == "fresh-csrf"
 
 
 def test_password_login_success_clears_stale_cookies(monkeypatch):
