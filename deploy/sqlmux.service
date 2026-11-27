@@ -13,7 +13,13 @@ Environment=PYTHONPATH=%h/.local/share/panel-services/sqlmux/current/src
 # 红线不变:仅 loopback + 只读白名单;PRO 常驻为用户决定,查询走个人 Archery 账号有审计
 Environment=SQLMUX_BASE_PORT=13306
 Environment=AGENT_ARCHERY_URL=https://archery.yunlu-tech.cn
-ExecStart=/usr/bin/python3 -m sqlmux serve --envs uat-cn,uat-sea,pro-cn,pro-sea
+# REQ-274 修订：_chrome_session() 走 chrome_cookie_auth 读 Chrome 登录态，
+# 而 Chrome cookie 是 AES 加密的，解密依赖 cryptography —— 系统 python 无此包
+# （externally-managed 且无 pip），导致 Archery 认证链全部失败：
+#   "No Archery auth source available (chrome: not available; env-cookie: not available)"
+# 改用 uv 托管环境注入 cryptography，不改系统 python。
+# 注意：uv 首次会 build 本包并缓存，之后启动约 1s。
+ExecStart=/usr/bin/uv run --with cryptography python -m sqlmux serve --envs uat-cn,uat-sea,pro-cn,pro-sea
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
